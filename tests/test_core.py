@@ -1,0 +1,198 @@
+"""Offline tests: engine logic against a simulated phone + parser tests. Run: python -m unittest discover tests"""
+import re, tempfile, unittest, os
+from pathlib import Path
+from core import parsers as P
+from core.adb import Result
+from core.engine import Engine
+from core.tweaks import TWEAK_BY_ID
+from core.recorder import Recorder, flatten, cpu_freq_pct
+
+
+class FakeAdb:
+    """Simulates `settings get/put/delete`, appops, cmd game. Optionally refuses writes."""
+    serial = "FAKE"
+
+    def __init__(self, refuse=False):
+        self.db = {}; self.refuse = refuse; self.zen = None; self.ops = {}; self.mode = {}; self.log = []
+
+    def sh(self, script, timeout=25, check=True):
+        out, ok = [], True
+        for line in script.split("\n"):
+            self.log.append(line)
+            m = re.match(r'echo "(@@.*)"; settings get (\w+) (\w+)', line)
+            if m:
+                out += [m.group(1), self.db.get(f"{m.group(2)}/{m.group(3)}", "null")]; continue
+            m = re.match(r"settings put (\w+) (\w+) (\S+)", line)
+            if m:
+                if self.refuse: ok = False; out.append("java.lang.SecurityException: denied")
+                else: self.db[f"{m.group(1)}/{m.group(2)}"] = m.group(3)
+                continue
+            m = re.match(r"settings delete (\w+) (\w+)", line)
+            if m: self.db.pop(f"{m.group(1)}/{m.group(2)}", None); out.append("Deleted 1 rows"); continue
+            m = re.match(r"cmd appops get (\S+) RUN_ANY_IN_BACKGROUND", line)
+            if m: out.append(f"RUN_ANY_IN_BACKGROUND: {self.ops[m.group(1)]}" if m.group(1) in self.ops else "No operations."); continue
+            m = re.match(r"cmd appops set (\S+) RUN_ANY_IN_BACKGROUND (\w+)", line)
+            if m: self.ops[m.group(1)] = m.group(2); continue
+            m = re.match(r"cmd game mode performance (\S+)", line)
+            if m: self.mode[m.group(1)] = "performance"; continue
+            m = re.match(r"cmd game mode (\S+)$", line)
+            if m: out.append(self.mode.get(m.group(1), "standard")); continue
+            m = re.match(r"cmd game reset (\S+)", line)
+            if m: self.mode.pop(m.group(1), None)
+        return Result(ok, "\n".join(out), 0 if ok else 1)
+
+
+class FakeStore:
+    def __init__(self, d):
+        self.dir = Path(d); (self.dir / "snapshots").mkdir(); (self.dir / "reports").mkdir()
+        self.state = {"originals": {}, "apps": {}, "game": None}; self.h = []
+    def save(self): pass
+    def add_history(self, *a, **k): self.h.append(a)
+    def read_history(self, n=300): return []
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.adb = FakeAdb(); self.st = FakeStore(self.tmp.name); self.e = Engine(self.adb, self.st)
+
+    def test_apply_verify_revert_unset_original(self):
+        t = TWEAK_BY_ID["anim_window"]
+        ok, _ = self.e.apply(t); self.assertTrue(ok)
+        self.assertEqual(self.adb.db["global/window_animation_scale"], "0.5")
+        self.assertIn("anim_window", self.st.state["originals"])
+        ok, _ = self.e.revert(t); self.assertTrue(ok)
+        self.assertNotIn("global/window_animation_scale", self.adb.db)   # original was unset -> deleted again
+        self.assertNotIn("anim_window", self.st.state["originals"])
+
+    def test_original_value_restored(self):
+        self.adb.db["global/window_animation_scale"] = "1.5"
+        t = TWEAK_BY_ID["anim_window"]; self.e.apply(t); self.e.revert(t)
+        self.assertEqual(self.adb.db["global/window_animation_scale"], "1.5")
+
+    def test_failed_write_rolls_back(self):
+        self.adb.db["global/window_animation_scale"] = "1.0"; self.adb.refuse = True
+        ok, msg = self.e.apply(TWEAK_BY_ID["anim_window"])
+        self.assertFalse(ok); self.assertEqual(self.adb.db["global/window_animation_scale"], "1.0")
+        self.assertEqual(self.st.state["originals"], {})
+
+    def test_noop_when_already_recommended(self):
+        self.adb.db["global/app_standby_enabled"] = "1"
+        ok, msg = self.e.apply(TWEAK_BY_ID["app_standby"]); self.assertTrue(ok); self.assertIn("already", msg)
+        self.assertEqual(self.st.state["originals"], {})
+
+    def test_multi_setting_and_reset_default(self):
+        t = TWEAK_BY_ID["private_dns"]; self.e.apply(t)
+        self.assertEqual(self.adb.db["global/private_dns_specifier"], "one.one.one.one")
+        self.e.reset_default(t)
+        self.assertEqual(self.adb.db["global/private_dns_mode"], "opportunistic")
+        self.assertNotIn("global/private_dns_specifier", self.adb.db)
+
+    def test_snapshot_restore(self):
+        self.adb.db["global/window_animation_scale"] = "1.0"
+        path = self.e.snapshot(); self.e.apply(TWEAK_BY_ID["anim_window"])
+        ok, _ = self.e.restore_snapshot(path); self.assertTrue(ok)
+        self.assertEqual(self.adb.db["global/window_animation_scale"], "1.0")
+
+    def test_app_restrict_restore(self):
+        self.adb.ops["com.x.game"] = "allow"
+        self.assertTrue(self.e.restrict_app("com.x.game")[0]); self.assertEqual(self.adb.ops["com.x.game"], "ignore")
+        self.e.restore_app("com.x.game"); self.assertEqual(self.adb.ops["com.x.game"], "allow")
+        self.assertFalse(self.e.restrict_app("bad;rm -rf /")[0])
+
+    def test_restore_all(self):
+        self.adb.db["global/window_animation_scale"] = "1.0"
+        self.e.apply(TWEAK_BY_ID["anim_window"]); self.e.restore_all()
+        self.assertEqual(self.adb.db["global/window_animation_scale"], "1.0")
+
+
+LIVE_SAMPLE = """@@meminfo
+MemTotal:        2848452 kB
+MemAvailable:     980000 kB
+Cached:           700000 kB
+SwapTotal:       1427452 kB
+SwapFree:        1000000 kB
+@@stat
+cpu  3357 0 4313 1362393 1000 0 100 0 0 0
+@@swaps
+Filename Type Size Used Priority
+/dev/block/zram0 partition 1427452 427452 -2
+@@psi
+some avg10=1.50 avg60=0.80 avg300=0.40 total=123
+full avg10=0.20 avg60=0.10 avg300=0.05 total=12
+@@cpu
+/sys/devices/system/cpu/cpufreq/policy0|1800000|500000|1800000|1800000|schedutil|schedutil performance|0 1 2 3
+/sys/devices/system/cpu/cpufreq/policy*|||||||
+@@cores
+cpu0|1800000|1
+cpu1||0
+@@battery
+Current Battery Service state:
+  AC powered: false
+  USB powered: true
+  status: 2
+  level: 87
+  voltage: 4012
+  temperature: 312
+@@current
+-450000
+@@zones
+cpu-thermal|38500
+gpu|41
+bad|0
+@@tstatus
+Thermal Status: 1
+@@df
+Filesystem 1K-blocks Used Available Use% Mounted on
+/dev/block/dm-9 51000000 30000000 20500000 60% /data
+"""
+
+
+class ParserTests(unittest.TestCase):
+    def test_live(self):
+        d, st = P.parse_live(LIVE_SAMPLE, None)
+        self.assertEqual(d["ram_total"], 2848452); self.assertAlmostEqual(d["ram_used_pct"], 65.6, 0)
+        self.assertEqual(d["zram_size"], 1427452); self.assertEqual(d["psi_some10"], 1.5)
+        self.assertEqual(len(d["policies"]), 1); self.assertEqual(d["policies"][0]["gov"], "schedutil")
+        self.assertEqual((d["batt_level"], d["batt_temp"], d["batt_mv"], d["batt_status"]), (87, 31.2, 4012, "Charging"))
+        self.assertEqual(d["powered"], ["USB"]); self.assertEqual(d["cur_ma"], 450.0)
+        self.assertEqual(d["zone_max"], 41.0); self.assertEqual(d["thermal_status"], 1)
+        self.assertEqual(d["disk"], (51000000, 30000000, 20500000)); self.assertEqual(st[0] > 0, True)
+        d2, _ = P.parse_live(LIVE_SAMPLE.replace("1362393", "1362993").replace("3357", "3757"), st)
+        self.assertIsNotNone(d2["cpu_pct"]); self.assertTrue(0 <= d2["cpu_pct"] <= 100)
+
+    def test_blocked_sources_do_not_crash(self):
+        d, _ = P.parse_live("@@meminfo\nMemTotal: 100 kB\nMemAvailable: 50 kB\n@@cpu\n/x/policy*|||||||\n@@df\n", None)
+        self.assertEqual(d["policies"], []); self.assertIsNone(d["cpu_pct"]); self.assertIsNone(d["disk"])
+
+    def test_misc(self):
+        self.assertEqual(P.parse_ping("10 packets transmitted, 10 received, 0% packet loss\nrtt min/avg/max/mdev = 20.1/25.5/40.2/5.0 ms"),
+                         dict(loss=0, min=20.1, avg=25.5, max=40.2))
+        self.assertEqual(P.codecs_found("codec SBC and AAC, aptX HD off"), ["AAC", "APTXHD", "SBC"])
+        self.assertEqual(P.parse_procs("  148,521K: com.android.systemui (pid 1234 / activities)")[0][1], "com.android.systemui")
+        w = P.parse_wifi("@@wifi\nmWifiInfo SSID: x, RSSI: -55, Link speed: 72Mbps, Frequency: 5180MHz, Wi-Fi standard: 11ac")
+        self.assertEqual((w["rssi"], w["speed"], w["freq"]), ("-55", "72", "5180"))
+
+
+class RecorderTests(unittest.TestCase):
+    def test_record_summary_csv(self):
+        rec = Recorder(); rec.add(P.parse_live(LIVE_SAMPLE, None)[0]); self.assertEqual(rec.samples, [])  # not active -> ignored
+        rec.start("My Game!")
+        d, st = P.parse_live(LIVE_SAMPLE, None); rec.add(d)
+        d2, _ = P.parse_live(LIVE_SAMPLE.replace("1362393", "1362993").replace("3357", "3757").replace("temperature: 312", "temperature: 352"), st); d2["t"] += 2; rec.add(d2)
+        rec.stop()
+        self.assertEqual(len(rec.samples), 2); self.assertAlmostEqual(cpu_freq_pct(d), 100.0)
+        text = rec.summary(); self.assertIn("Battery temperature", text); self.assertIn("max 35.2", text); self.assertIn("not an FPS benchmark", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = rec.default_path(tmp); self.assertIn("My_Game", path.name)
+            rec.to_csv(path); lines = path.read_text(encoding="utf-8").strip().split("\n")
+        self.assertEqual(len(lines), 3); self.assertIn("freq_policy0_mhz", lines[0]); self.assertIn("batt_temp", lines[0])
+
+    def test_unreadable_metrics_are_blank(self):
+        rec = Recorder(); rec.start("x"); rec.add(P.parse_live("@@meminfo\nMemTotal: 100 kB\nMemAvailable: 50 kB\n", None)[0]); rec.stop()
+        self.assertIn("not readable", rec.summary())
+        with tempfile.TemporaryDirectory() as tmp:
+            rec.to_csv(Path(tmp) / "a.csv"); self.assertEqual(len((Path(tmp) / "a.csv").read_text().strip().split("\n")), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
