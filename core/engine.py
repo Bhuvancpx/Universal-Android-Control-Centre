@@ -11,6 +11,7 @@ from pathlib import Path
 from .tweaks import TWEAKS, TWEAK_BY_ID, Tweak, Action
 from .adb import AdbError, Result
 from . import parsers as P
+from .report_storage import resolve_for_write, unique_path
 
 log = logging.getLogger("rac.engine")
 VALID = re.compile(r"^[A-Za-z0-9._\-]+$")
@@ -107,9 +108,12 @@ class Engine:
         pairs = sorted({(ns, k) for t in TWEAKS for ns, k, _, _ in t.settings})
         return self.read_pairs(pairs)
 
-    def apply(self, t: Tweak):
+    def apply(self, t: Tweak, sdk_version: int | None = None):
         with self.lock, self.operation() as s:
             ds = self._ds(s)
+            # Check SDK compatibility
+            if sdk_version is not None and t.min_sdk > sdk_version:
+                return False, f"tweak requires Android SDK {t.min_sdk}+, device has SDK {sdk_version}"
             keys = [self._key(ns, k) for ns, k, _, _ in t.settings]
             pairs = [(ns, k) for ns, k, _, _ in t.settings]
             cur = self.read_pairs(pairs)
@@ -135,8 +139,17 @@ class Engine:
                 if back is not None and all(back.get(k) == orig[t.id].get(k) for k in keys):
                     orig.pop(t.id, None)     # confirmed restored: the backup is no longer needed
                     msg = f"failed, original restored ({r.out[:120]})"
-                else:                        # keep the backup so Revert can fix it later
+                elif back is not None:
+                    # Read-back succeeded but values don't match original.
+                    # Rollback is unconfirmed - values changed differently than expected.
+                    # Keep the backup so Revert can fix it later.
                     msg = f"failed AND rollback unconfirmed: backup kept, use Revert ({r.out[:120]})"
+                else:
+                    # Read-back failed entirely - device state is unknown.
+                    # The _restore_vals write may have succeeded or failed;
+                    # we cannot verify. Keep the backup for safety and
+                    # require manual verification.
+                    msg = f"failed, rollback read-back error: backup kept, manual verification required ({r.out[:120]})"
                 self.store.save()
             else:
                 msg = "applied and verified"
@@ -295,6 +308,7 @@ class Engine:
                f"<h2>Before / after</h2><table><tr><th>Metric</th><th>Before</th><th>After</th><th>Delta</th></tr>{rows(compare_rows)}</table>"
                f"<h2>Change history</h2><table><tr><th>Time</th><th>Action</th><th>Target</th><th>OK</th><th>Detail</th></tr>{rows(hist)}</table>"
                "<p>Diagnostics are read-only; changes are reversible. No FPS claims are made without a benchmark.</p></body></html>")
-        path = self.store.dir / "reports" / f"report_{time.strftime('%Y%m%d_%H%M%S')}.html"
+        folder, _fallback, _note = resolve_for_write(self.store)
+        path = unique_path(folder, f"report_{time.strftime('%Y%m%d_%H%M%S')}.html")
         path.write_text(doc, encoding="utf-8")
         return str(path)

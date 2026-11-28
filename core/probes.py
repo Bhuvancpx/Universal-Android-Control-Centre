@@ -88,8 +88,19 @@ def parse_probes(text: str) -> dict:
     return out
 
 
-def run_probes(adb, timeout: int = 90) -> dict:
-    """Run every probe on the device behind `adb` (an Adb or a pinned Session). Missing results simply
-    stay absent, which downstream code treats as 'Not probed'."""
+def run_probes(adb, timeout: int = 90, cancel_token=None) -> dict:
+    """Run every probe on the device behind `adb` (an Adb or a pinned Session). Missing results
+    stay absent unless the probe script itself timed out, in which case unreached probes are
+    recorded as FAILED with the timeout reason."""
+    if cancel_token is not None:
+        cancel_token.check()
     r = adb.sh(PROBE_SCRIPT, timeout=timeout, check=False)
-    return parse_probes(r.out)
+    if cancel_token is not None:
+        cancel_token.check()
+    parsed = parse_probes(r.out)
+    if r.rc == -9 or (not r.ok and "TIMEOUT" in (r.out or "").upper()):
+        detail = (r.out or f"TIMEOUT after {timeout}s").strip()
+        for name, _, _ in PROBES:
+            if name not in parsed:
+                parsed[name] = Probe(name, FAILED, detail)
+    return parsed

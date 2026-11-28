@@ -33,6 +33,9 @@ class Store:
         self.state = self._load(self.state_file, {})
         self._migrate_state()
         self.cfg = self._load(self.cfg_file, {})
+        # Initialise the global active theme from persisted config (midnight default).
+        from ui.theme import set_theme as _set_theme
+        _set_theme(self.cfg.get("theme", "midnight"))
 
     # ---------- schema / per-device state
     def _migrate_state(self):
@@ -88,9 +91,47 @@ class Store:
 
     @staticmethod
     def _dump(path: Path, data):
+        """Write *data* to *path* atomically and durably.
+
+        A temporary file is created in the same directory as *path* (so the final
+        ``os.replace`` is a same-volume rename), the JSON payload is written to it,
+        flushed and fsynced, and only then is it atomically moved over *path*.
+        If anything fails before the replace, the temporary file is removed and *path*
+        is left untouched.
+
+        Durability note: the data is guaranteed to be on disk before the rename, but
+        a system crash after the rename can still lose the write if the containing
+        filesystem does not honour fsync (common on some cloud/object stores). This
+        is the best guarantee available without a journaling/atomic-write framework.
+        """
         tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
-        tmp.replace(path)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+        err = None
+        try:
+            payload = json.dumps(data, indent=2, default=str).encode("utf-8")
+            os.write(fd, payload)
+            os.fsync(fd)
+        except Exception as exc:
+            err = exc
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if err is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise err
+        try:
+            tmp.replace(path)
+        except Exception as exc:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise exc
 
     def save(self):
         self._dump(self.state_file, self.state)
@@ -117,12 +158,20 @@ class Store:
     def read_history(self, limit=300, serial=None):
         try:
             lines = self.hist_file.read_text(encoding="utf-8").splitlines()
-            recs = [json.loads(l) for l in reversed(lines)]
-            if serial:
-                recs = [r for r in recs if r.get("serial") in (serial, None)]
-            return recs[:limit]
         except Exception:
             return []
+        # Parse each line, skipping malformed entries
+        recs = []
+        for line in reversed(lines):
+            try:
+                rec = json.loads(line)
+                recs.append(rec)
+            except (json.JSONDecodeError, ValueError):
+                # Skip malformed lines rather than losing all history
+                continue
+        if serial:
+            recs = [r for r in recs if r.get("serial") in (serial, None)]
+        return recs[:limit]
 
     def tail(self, path: Path, n=200) -> str:
         try:

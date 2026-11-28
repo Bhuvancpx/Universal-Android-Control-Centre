@@ -327,6 +327,13 @@ class UiStateResetTests(unittest.TestCase):
             os.environ["APPDATA"] = t
             adb = FleetAdb(("A", "B")); adb.set_serial("A")
             win = mw.MainWindow(adb, Store(Path(t) / "s"))
+            # This window is deliberately never shown; hand it to the lifecycle
+            # helper so the page tree is destroyed after the test instead of at
+            # interpreter shutdown.  MainWindow also builds an unparented
+            # ConnectivityPage, which is released separately (cleanups run LIFO).
+            from tests.qt_lifecycle import release_window
+            self.addCleanup(release_window, win.connect_page)
+            self.addCleanup(release_window, win)
             static = "@@props\nro.product.manufacturer=Xiaomi\nro.product.brand=Redmi\nro.build.version.sdk=35\n@@nproc\n8\n"
             win.on_static(P.parse_static(static, serial="A"))
             d, _ = P.parse_live(LIVE_SAMPLE, None); win.on_sample(d); win.on_sample(d)
