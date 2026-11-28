@@ -3,18 +3,30 @@ manages target selection, and runs shell scripts through stdin without quoting i
 from __future__ import annotations
 import logging, os, re, shutil, subprocess, threading, time
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 log = logging.getLogger("rac.adb")
 cmdlog = logging.getLogger("rac.adbcmd")   # structured ADB command log (see store.setup_logging)
 SAFE_REMOTE = re.compile(r"^/[\w ./()+,@#%=~\-]+$")
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
-DEFAULT_ADB = r"D:\platform-tools-latest-windows\platform-tools\adb.exe"
 FAIL_RE = re.compile(r"Exception|Permission Denial|Error:|Unknown (command|option)|Bad argument|Unable to|Aborting|not allowed", re.I)
 
 
 class AdbError(Exception):
     pass
+
+
+class ConnectionState(str, Enum):
+    """Deterministic device-connection and operation-lock states."""
+
+    NO_DEVICE = "no_device"
+    DEVICE_DETECTED = "device_detected"
+    DEVICE_READY = "device_ready"
+    DEVICE_UNAUTHORIZED = "device_unauthorized"
+    DEVICE_OFFLINE = "device_offline"
+    OPERATION_ACTIVE = "operation_active"
+    SWITCH_PENDING = "switch_pending"
 
 
 @dataclass
@@ -93,7 +105,8 @@ def parse_device_line(line: str) -> AdbDevice | None:
 
 
 def locate_adb(user_path: str | None = None) -> str | None:
-    cands = [user_path, os.environ.get("ADB_PATH"), DEFAULT_ADB,
+    """Find adb.exe: explicit setting, ADB_PATH, local platform-tools folder, ANDROID_HOME, PATH."""
+    cands = [user_path, os.environ.get("ADB_PATH"),
              str(Path(__file__).resolve().parents[1] / "platform-tools" / "adb.exe"), shutil.which("adb")]
     for root in (os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT")):
         if root:
@@ -113,8 +126,8 @@ class Session:
     """A handle pinned to ONE device serial. Every command issued through it goes to that
     serial even if the app's selected device changes meanwhile."""
 
-    def __init__(self, adb: "Adb", serial: str):
-        self._adb, self.serial = adb, serial
+    def __init__(self, adb: "Adb", serial: str, epoch: int = 0):
+        self._adb, self.serial, self.epoch = adb, serial, epoch
 
     def sh(self, script: str, timeout: int = 25, check: bool = True, quiet: bool = False) -> Result:
         return self._adb._sh(self.serial, script, timeout, check, quiet)
@@ -134,35 +147,270 @@ class Adb:
         self._tlock = threading.RLock()
         self._busy = 0                      # number of operations currently pinned to self.serial
         self._pending: tuple | None = None  # a device switch requested while an operation was running
+        self._requested_serial: str | None = None
+        self._explicit_selection: bool = False
+        self._active_sessions: set[Session] = set()   # live pins, tracked by object identity
+        self._last_devices: list[AdbDevice] = []
+        self._devices_known: bool = False              # has discovery reported a list yet?
+        self._state: ConnectionState = ConnectionState.NO_DEVICE
+        self._epoch: int = 0
+        self._scan_epoch: int = 0
+
+    @property
+    def requested_serial(self) -> str | None:
+        with self._tlock:
+            return self._requested_serial
+
+    @property
+    def pending_serial(self) -> str | None:
+        with self._tlock:
+            return self._pending[0] if self._pending is not None else None
+
+    @property
+    def connection_state(self) -> ConnectionState:
+        with self._tlock:
+            return self._state
+
+    @property
+    def selection_epoch(self) -> int:
+        with self._tlock:
+            return self._epoch
+
+    @property
+    def explicit_selection(self) -> bool:
+        with self._tlock:
+            return self._explicit_selection
+
+    def begin_device_scan(self) -> int:
+        """Reserve a monotonic scan token so stale async device lists are ignored."""
+        with self._tlock:
+            self._scan_epoch += 1
+            return self._scan_epoch
+
+    def is_scan_stale(self, scan_epoch: int | None) -> bool:
+        with self._tlock:
+            return scan_epoch is not None and scan_epoch < self._scan_epoch
+
+    @property
+    def is_operation_active(self) -> bool:
+        with self._tlock:
+            return self._busy > 0
+
+    @property
+    def is_switch_pending(self) -> bool:
+        with self._tlock:
+            return self._busy > 0 and self._pending is not None and self._pending[0] != self.serial
+
+    @property
+    def last_devices(self) -> list[AdbDevice]:
+        with self._tlock:
+            return list(self._last_devices)
+
+    @property
+    def devices_known(self) -> bool:
+        """True once discovery has reported a device list (even an empty one)."""
+        with self._tlock:
+            return self._devices_known
+
+    @property
+    def target_device(self) -> AdbDevice | None:
+        with self._tlock:
+            target = self._requested_serial or self.serial
+            if not target:
+                return None
+            return next((d for d in self._last_devices if d.serial == target), None)
+
+    @property
+    def is_target_unavailable(self) -> bool:
+        with self._tlock:
+            if not self._requested_serial or not self._last_devices:
+                return False
+            d = next((x for x in self._last_devices if x.serial == self._requested_serial), None)
+            return d is None or not d.is_ready
+
+    def _is_ready_serial(self, serial: str | None) -> bool:
+        """True when discovery currently reports this serial as an authorized device.
+
+        Caller must hold self._tlock.
+        """
+        return any(d.serial == serial and d.is_ready for d in self._last_devices)
+
+    def _update_state(self) -> None:
+        """Recompute deterministic connection state. Caller must hold self._tlock."""
+        if self._busy > 0:
+            if self._pending is not None and self._pending[0] != self.serial:
+                self._state = ConnectionState.SWITCH_PENDING
+            else:
+                self._state = ConnectionState.OPERATION_ACTIVE
+            return
+        devs = self._last_devices
+        target = self._requested_serial or self.serial
+        if not devs:
+            # Discovery reports nothing attached. A remembered or operation-pinned serial is
+            # not evidence that the phone is still there, so readiness is never claimed from
+            # a serial alone; the pinned/operation state is reported by the branch above.
+            self._state = ConnectionState.NO_DEVICE
+            return
+        if target:
+            d = next((x for x in devs if x.serial == target), None)
+            if d is not None:
+                if d.is_ready:
+                    self._state = ConnectionState.DEVICE_READY
+                elif d.state == "unauthorized":
+                    self._state = ConnectionState.DEVICE_UNAUTHORIZED
+                elif d.state == "offline":
+                    self._state = ConnectionState.DEVICE_OFFLINE
+                else:
+                    self._state = ConnectionState.DEVICE_DETECTED
+                return
+            self._state = ConnectionState.DEVICE_DETECTED if devs else ConnectionState.NO_DEVICE
+            return
+        if any(d.is_ready for d in devs):
+            self._state = ConnectionState.DEVICE_DETECTED
+        elif any(d.state == "unauthorized" for d in devs):
+            self._state = ConnectionState.DEVICE_UNAUTHORIZED
+        elif any(d.state == "offline" for d in devs):
+            self._state = ConnectionState.DEVICE_OFFLINE
+        else:
+            self._state = ConnectionState.DEVICE_DETECTED
 
     # ---------- target selection (thread-safe, deferred while an operation is running)
-    def set_serial(self, serial: str | None) -> bool:
+    def set_serial(self, serial: str | None, *, explicit: bool = True) -> bool:
         """Change the active device. Returns False (and defers the change) while an operation is
-        in flight, so a running apply/restore can never straddle two phones."""
+        in flight, so a running apply/restore can never straddle two phones.
+
+        The selection epoch advances only for a meaningful transition: a repeated request for
+        the device that is already targeted changes nothing and does not invalidate results.
+        """
         serial = serial.strip() if serial else None
         with self._tlock:
+            wanted_explicit = bool(explicit and serial)
+            request_changed = (serial != self._requested_serial
+                               or wanted_explicit != self._explicit_selection)
+            self._requested_serial = serial
+            self._explicit_selection = wanted_explicit
+            if request_changed:
+                self._epoch += 1                 # the user's target intent changed
             if self._busy > 0:
-                self._pending = (serial,)
+                if serial != self.serial:
+                    self._pending = (serial,)    # a no-op request defers nothing
+                else:
+                    # Asking for the pinned device again cancels any deferred switch.
+                    self._pending = None
+                self._update_state()
                 return False
-            self.serial, self._pending = serial, None
+            self._pending = None
+            if serial != self.serial:
+                self.serial = serial
+                if not request_changed:
+                    self._epoch += 1             # the active target changed
+            self._update_state()
             return True
 
-    def select_device(self, serial: str | None) -> None:
+    def select_device(self, serial: str | None) -> bool:
         """Explicitly set the active target serial."""
-        self.set_serial(serial)
+        return self.set_serial(serial, explicit=True)
+
+    def reconcile_devices(self, devs: list[AdbDevice], scan_epoch: int | None = None) -> str | None:
+        """Synchronize active serial and connection state with discovered ADB devices.
+
+        Never alters the active target while an operation is running, never overrides an
+        explicit user selection, ignores stale async device scans, and never guesses when
+        multiple devices are ready. Automatic fallback applies only to implicitly adopted devices.
+        """
+        with self._tlock:
+            if scan_epoch is not None and scan_epoch < self._scan_epoch:
+                return self.serial
+            # Background polls (scan_epoch=None) never mint a new scan generation: doing so
+            # would silently invalidate an explicit rescan that is still in flight. Only
+            # begin_device_scan() advances the generation, so stale manual results stay
+            # rejected while the freshest background list is always applied.
+            self._devices_known = True
+            self._last_devices = list(devs or [])
+            if self._busy > 0:
+                self._update_state()
+                return self.serial
+            ready = [d for d in self._last_devices if d.is_ready]
+            ready_serials = [d.serial for d in ready]
+            target = self._requested_serial
+            if target is None and self.serial and not self._explicit_selection and self.serial in ready_serials:
+                target = self.serial
+                self._requested_serial = target
+            if target:
+                if target in ready_serials:
+                    if self.serial != target:
+                        self.serial = target
+                        self._epoch += 1
+                elif not self._explicit_selection and len(ready) == 1:
+                    # Implicitly adopted single device disappeared: adopt the only remaining ready device.
+                    adopted = ready[0].serial
+                    self._requested_serial = adopted
+                    self._explicit_selection = False
+                    if self.serial != adopted:
+                        self.serial = adopted
+                        self._epoch += 1
+                else:
+                    if self.serial is not None:
+                        self.serial = None
+                        self._epoch += 1
+            else:
+                if len(ready) == 1:
+                    adopted = ready[0].serial
+                    self._requested_serial = adopted
+                    self._explicit_selection = False
+                    if self.serial != adopted:
+                        self.serial = adopted
+                        self._epoch += 1
+                else:
+                    if self.serial is not None:
+                        self.serial = None
+                        self._epoch += 1
+            self._update_state()
+            return self.serial
 
     def begin_operation(self) -> Session:
         with self._tlock:
             if not self.serial:
                 raise AdbError("No target Android device selected")
+            sess = Session(self, self.serial, epoch=self._epoch)
             self._busy += 1
-            return Session(self, self.serial)
+            self._active_sessions.add(sess)
+            self._update_state()
+            return sess
 
-    def end_operation(self, _sess: Session | None = None) -> None:
+    def end_operation(self, sess: Session | None = None) -> None:
+        """Release exactly one pinned operation.
+
+        Only a session that is currently pinned can release it: an omitted, foreign,
+        unknown or already-ended session changes nothing. The busy count therefore cannot
+        be decremented twice or driven negative, and a pending device change is applied only
+        after the last valid session has ended.
+        """
         with self._tlock:
+            if sess not in self._active_sessions:
+                return
+            self._active_sessions.discard(sess)
             self._busy = max(0, self._busy - 1)
-            if self._busy == 0 and self._pending is not None:
-                self.serial, self._pending = self._pending[0], None
+            if self._busy > 0:
+                self._update_state()
+                return
+            if self._pending is not None:
+                target, self._pending = self._pending[0], None
+                if self._devices_known and not self._is_ready_serial(target):
+                    # The requested phone is gone: never adopt a missing target and never
+                    # substitute another device. The explicit request stays recorded so the
+                    # next discovery can re-adopt it, and the UI shows it as unavailable.
+                    if self.serial is not None:
+                        self.serial = None
+                        self._epoch += 1
+                elif target != self.serial:
+                    self.serial = target
+                    self._epoch += 1
+            if self._devices_known and self.serial and not self._is_ready_serial(self.serial):
+                # The pinned phone disappeared during the operation: stop claiming it.
+                self.serial = None
+                self._epoch += 1
+            self._update_state()
 
     def _run(self, args: list[str], stdin: bytes | None = None, timeout: int = 25) -> tuple[int, str]:
         if not self.path:
@@ -173,6 +421,11 @@ class Adb:
         out = out.replace("\r\n", "\n").replace("\r", "")
         out = "\n".join(l for l in out.split("\n") if not l.startswith("* daemon"))
         return p.returncode, out
+
+    def version(self) -> Result:
+        """`adb version` output; used by the settings page to prove the binary works."""
+        rc, out = self._run(["version"], timeout=15)
+        return Result(rc == 0, out.strip(), rc)
 
     def devices(self) -> list[AdbDevice]:
         """Detect all connected Android devices with detailed classification."""

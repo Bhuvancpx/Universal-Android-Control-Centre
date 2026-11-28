@@ -4,6 +4,19 @@ import re
 from dataclasses import dataclass, field
 
 
+def _validate_props(props: dict) -> dict:
+    """Ensure all property values are strings, as Android getprop returns.
+
+    Android properties are always strings. This helper normalizes the props dict
+    so downstream code can safely call .get() expecting string returns. Non-string
+    values are converted to str; missing keys are handled by callers via .get() with
+    default values.
+    """
+    if not isinstance(props, dict):
+        return {}
+    return {k: str(v) if v is not None else "" for k, v in props.items()}
+
+
 @dataclass
 class DeviceInfo:
     serial: str = ""
@@ -24,6 +37,8 @@ class DeviceInfo:
     cpu_cores: int = 1
     cpu_summary: str = ""
     gpu_renderer: str = ""
+    display_resolution: str = ""     # "720x1600" as reported by `wm size`
+    display_density: int = 0         # dpi as reported by `wm density`
     total_ram_bytes: int = 0
     total_storage_bytes: int = 0
     is_low_ram: bool = False
@@ -32,17 +47,19 @@ class DeviceInfo:
     bootloader_locked: str = "Unknown"
     props: dict = field(default_factory=dict)
 
+    def __post_init__(self):
+        # Normalize props to ensure all values are strings
+        object.__setattr__(self, 'props', _validate_props(self.props))
+
     @property
     def display_title(self) -> str:
-        parts = []
-        if self.brand and self.brand.lower() != "unknown":
-            parts.append(self.brand.title())
-        elif self.manufacturer and self.manufacturer.lower() != "unknown":
-            parts.append(self.manufacturer.title())
-        if self.model and self.model.lower() != "unknown":
-            if not parts or self.model.lower() not in parts[0].lower():
-                parts.append(self.model)
-        return " ".join(parts) or "Android Device"
+        """Readable device name: "Redmi A5", not "Redmi Redmi A5" and not just "Redmi"."""
+        brand = self.brand if self.brand and self.brand.lower() != "unknown" else self.manufacturer
+        brand = brand if brand and brand.lower() != "unknown" else ""
+        model = self.model if self.model and self.model.lower() != "unknown" else ""
+        if model and brand and model.lower().startswith(brand.lower()):
+            return model
+        return " ".join(p for p in (brand.title() if brand else "", model) if p) or "Android Device"
 
     @property
     def android_version_display(self) -> str:

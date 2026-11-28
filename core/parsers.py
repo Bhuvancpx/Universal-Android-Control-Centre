@@ -28,6 +28,7 @@ for k in ro.product.manufacturer ro.product.brand ro.product.model ro.product.de
 echo @@cpuinfo; grep -E 'Hardware|CPU part|CPU implementer|model name' /proc/cpuinfo | sort | uniq -c
 echo @@nproc; nproc
 echo @@gpu; dumpsys SurfaceFlinger 2>/dev/null | grep -m2 -E 'GLES|Vulkan'
+echo @@display; wm size 2>/dev/null; wm density 2>/dev/null
 echo @@vm; cat /proc/sys/vm/swappiness 2>/dev/null; cat /sys/block/zram0/comp_algorithm 2>/dev/null
 echo @@dt; (cat /proc/device-tree/model 2>/dev/null; echo; cat /proc/device-tree/compatible 2>/dev/null; echo; cat /sys/devices/soc0/machine 2>/dev/null) | tr '\000' ' '
 echo @@root; (which su 2>/dev/null || ls /system/bin/su 2>/dev/null || ls /system/xbin/su 2>/dev/null) && echo "su_found" || echo "su_none"
@@ -88,6 +89,73 @@ def _int(x):
     return int(x) if re.fullmatch(r"-?\d+", x) else None
 
 
+_GPU_API = re.compile(r"(?i)\b(OpenGL ES|Vulkan)\s*(\d+(?:\.\d+)*)")
+_GPU_DRIVER = re.compile(r"\b(V@[\w.\-]+)")
+
+
+def gpu_details(raw: str) -> dict:
+    """Turn a SurfaceFlinger renderer dump into short, readable fields.
+
+    The raw renderer line can be hundreds of characters long (driver build paths, GIT hashes),
+    which stretches any card that shows it. The UI therefore displays only these fields and keeps
+    the untouched string in ``raw`` for evidence/reporting; nothing is guessed when a field is
+    absent.
+    """
+    text = (raw or "").strip()
+    info = {"available": False, "vendor": "", "device": "", "apis": [], "driver": "",
+            "summary": "", "detail": "", "raw": text}
+    if not text or "not exposed" in text.lower():
+        return info
+    vendor = device = driver = ""
+    apis: list[str] = []
+    for chunk in text.split("|"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        m = re.match(r"(?i)^(GLES|OpenGL ES|Vulkan)\s*:\s*(.*)$", chunk)
+        prefix = ""
+        if m:
+            prefix = "OpenGL ES" if m.group(1).upper() in ("GLES", "OPENGL ES") else "Vulkan"
+            chunk = m.group(2).strip()
+        fields = [f.strip() for f in chunk.split(",") if f.strip()]
+        if not fields:
+            continue
+        if len(fields) >= 2:
+            vendor = vendor or fields[0]
+            device = device or fields[1]
+            blob = " ".join(fields[2:])
+        else:
+            blob = fields[0]
+            if prefix:
+                api_hit = _GPU_API.search(f"{prefix} {blob}")
+            else:
+                api_hit = _GPU_API.search(blob)
+            if api_hit is None:
+                device = device or blob
+            blob = ""
+        api_hit = _GPU_API.search(blob)
+        if api_hit:
+            name = "OpenGL ES" if api_hit.group(1).upper() in ("GLES", "OPENGL ES") else "Vulkan"
+            api = f"{name} {api_hit.group(2)}"
+            if api not in apis:
+                apis.append(api)
+        drv = _GPU_DRIVER.search(blob)
+        if drv and not driver:
+            driver = drv.group(1)
+    # The mock/simple form "GLES: ARM Mali-G57" carries no commas: the whole tail is the renderer.
+    if not device:
+        first = text.split("|", 1)[0]
+        tail = re.sub(r"(?i)^(GLES|OpenGL ES|Vulkan)\s*:\s*", "", first).strip()
+        device = tail
+    device = re.sub(r"\s*\((?:TM|R)\)", "", device).strip()
+    info.update(available=bool(device or vendor or apis), vendor=vendor, device=device,
+                apis=apis, driver=driver)
+    summary = device or vendor
+    detail = " · ".join(p for p in (vendor, ", ".join(apis), driver) if p)
+    info["summary"], info["detail"] = summary, detail or "reported by SurfaceFlinger"
+    return info
+
+
 def parse_static(text: str, serial: str = "") -> dict:
     s = split_sections(text)
     props = {}
@@ -122,6 +190,18 @@ def parse_static(text: str, serial: str = "") -> dict:
     sdk_val = _int(props.get("ro.build.version.sdk")) or 0
     is_low_ram = props.get("ro.config.low_ram", "").lower() == "true"
 
+    # Display: `wm size` / `wm density` report the real panel; absent output stays empty.
+    display_lines = [l.strip() for l in s.get("display", []) if l.strip()]
+    resolution = ""
+    density = 0
+    for line in display_lines:
+        m = re.search(r"Physical size:\s*(\d+x\d+)", line)
+        if m and not resolution:
+            resolution = m.group(1)
+        m = re.search(r"Physical density:\s*(\d+)", line)
+        if m and not density:
+            density = int(m.group(1))
+
     dev_info = DeviceInfo(
         serial=serial,
         manufacturer=props.get("ro.product.manufacturer") or props.get("ro.product.brand") or "Unknown",
@@ -139,6 +219,8 @@ def parse_static(text: str, serial: str = "") -> dict:
         cpu_cores=nproc,
         cpu_summary="; ".join(cpuinfo) or "n/a",
         gpu_renderer=gpu,
+        display_resolution=resolution,
+        display_density=density,
         total_storage_bytes=total_storage,
         is_low_ram=is_low_ram,
         is_root=is_root,
@@ -160,6 +242,7 @@ def parse_static(text: str, serial: str = "") -> dict:
     return dict(
         props=props,
         gpu=gpu,
+        gpu_info=gpu_details(gpu),
         cpuinfo=cpuinfo,
         nproc=str(nproc),
         vm=vm,

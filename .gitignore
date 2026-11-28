@@ -1,19 +1,46 @@
 # Python
 __pycache__/
 *.py[cod]
-.venv/
+.pyc
+.Pycache
 venv/
+.envv/
+.virtualenvs/
+/.venv/
+venv/
+ENV/
+env/
+# Unit test cache
 .pytest_cache/
 
 # Build and runtime artifacts
 build/
 dist/
 *.spec
-*.log
-*.csv
 
 # OS/editor files
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
+
+# Local configuration and credentials (should never be committed)
+config.py
+local_config.py
+credentials.py
+secrets.py
+.env
+
+# Logs and reports
+*.log
+*.csv
+reports/
+archive/
+
+# Device data and temporary files
+*.tmp
+*.temp
+.cache/
+
+# PyInstaller / Nuitka
+*.manifest

@@ -1,8 +1,16 @@
-"""Background polling thread with multi-device detection, dynamic target selection,
-and non-blocking vitals streaming."""
+"""Background monitor: one thread, one device, no duplicate workers.
+
+It polls only while it is running and not paused, emits a static profile once per connected
+device and a live sample per interval. Only one Monitor instance may run at a time; the window
+keeps the single instance and stops it on close.
+"""
 from __future__ import annotations
-import logging, time
+
+import logging
+import time
+
 from PySide6.QtCore import QThread, Signal
+
 from core.adb import locate_adb
 from core import parsers as P
 
@@ -18,97 +26,124 @@ class Monitor(QThread):
     def __init__(self, adb, interval=2.0):
         super().__init__()
         self.adb = adb
-        self.interval = interval
+        self.interval = max(0.5, float(interval))
         self._run = True
-        self._target_serial: str | None = None
-        self._known_serials: list[str] = []
+        self._paused = False
+        self._known_devices: list[tuple[str, str]] = []
 
+    @property
+    def _target_serial(self) -> str | None:
+        req = getattr(self.adb, "requested_serial", None)
+        return req if req is not None else getattr(self.adb, "serial", None)
+
+    # ----------------------------------------------------------- controls
     def stop(self):
         self._run = False
 
-    def select_device(self, serial: str | None):
-        """Request switching the active monitor device."""
-        self._target_serial = serial.strip() if serial else None
+    def pause(self):
+        self._paused = True
 
-    def _sleep(self, s):
-        end = time.time() + s
+    def resume(self):
+        self._paused = False
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    def set_interval(self, seconds: float):
+        self.interval = max(0.5, min(60.0, float(seconds)))
+
+    def select_device(self, serial: str | None):
+        self.adb.set_serial(serial)
+
+    def _sleep(self, seconds: float):
+        end = time.time() + seconds
         while self._run and time.time() < end:
             time.sleep(0.1)
 
+    # --------------------------------------------------------------- loop
     def run(self):
-        have_static, prev = False, None
+        have_static, prev, active_serial = False, None, None
         last_dev_check = 0.0
 
         while self._run:
+            if self._paused:
+                self._sleep(0.25)
+                continue
             t0 = time.time()
             try:
-                # 1. Ensure ADB binary is located
                 if not self.adb.path:
                     self.adb.path = locate_adb(self.adb.user_path)
                     if not self.adb.path:
-                        self.status.emit("err", "adb.exe not found - use 'Set adb.exe…'")
+                        self.status.emit("err", "adb.exe not found - set it in Settings")
                         self._sleep(3)
                         continue
 
-                # 2. Check connected devices
                 devs = self.adb.devices()
-                current_serials = [d.serial for d in devs]
-                if current_serials != self._known_serials or (time.time() - last_dev_check > 5):
-                    self._known_serials = current_serials
+                current_sig = [(d.serial, d.state) for d in devs]
+                if current_sig != self._known_devices or (time.time() - last_dev_check > 5):
+                    self._known_devices = current_sig
                     last_dev_check = time.time()
                     self.devices_changed.emit(devs)
 
-                ready = [d for d in devs if d.is_ready]
+                reconcile = getattr(self.adb, "reconcile_devices", None)
+                bound_serial = reconcile(devs) if reconcile else getattr(self.adb, "serial", None)
 
-                if not ready:
-                    self.adb.set_serial(None)
-                    have_static, prev = False, None
-                    unauth = any(d.state == "unauthorized" for d in devs)
-                    offline = any(d.state == "offline" for d in devs)
-                    if unauth:
-                        self.status.emit("warn", "Device unauthorized: accept USB debugging RSA prompt on phone")
-                    elif offline:
-                        self.status.emit("warn", "Device offline: reconnect USB cable or toggle debugging")
+                if not bound_serial:
+                    have_static, prev, active_serial = False, None, None
+                    req = getattr(self.adb, "requested_serial", None)
+                    req_dev = next((d for d in devs if d.serial == req), None) if req else None
+                    ready = [d for d in devs if d.is_ready]
+                    if req_dev is not None and req_dev.state == "unauthorized":
+                        self.status.emit("warn", "Device unauthorized: accept the USB debugging prompt on the phone")
+                    elif req_dev is not None and req_dev.state == "offline":
+                        self.status.emit("warn", "Device offline: reconnect the cable or toggle USB debugging")
+                    elif req is not None:
+                        self.status.emit("warn", f"Selected device {req} is unavailable or disconnected")
+                    elif any(d.state == "unauthorized" for d in devs):
+                        self.status.emit("warn", "Device unauthorized: accept the USB debugging prompt on the phone")
+                    elif any(d.state == "offline" for d in devs):
+                        self.status.emit("warn", "Device offline: reconnect the cable or toggle USB debugging")
+                    elif len(ready) > 1:
+                        self.status.emit("warn", "Several devices connected: select the target in the device list")
                     else:
-                        self.status.emit("warn", "No Android device detected: connect via USB or Wireless ADB")
+                        self.status.emit("warn", "No Android device detected: connect by USB or Wireless ADB")
                     self._sleep(2.0)
                     continue
 
-                # 3. Determine active device
-                ready_serials = [d.serial for d in ready]
-                if self._target_serial and self._target_serial in ready_serials:
-                    active_serial = self._target_serial
-                elif len(ready) == 1:
-                    active_serial = ready[0].serial
-                    self._target_serial = active_serial
-                elif self.adb.serial in ready_serials:
-                    active_serial = self.adb.serial
-                else:
-                    active_serial = ready[0].serial
-                    self._target_serial = active_serial
+                sess = self.adb.begin_operation()
+                try:
+                    if sess.serial != active_serial:
+                        have_static, prev, active_serial = False, None, sess.serial
 
-                # If device switched, reset static info and prev CPU state
-                # (set_serial defers the switch while an apply/restore is in flight)
-                if self.adb.serial != active_serial:
-                    if self.adb.set_serial(active_serial):
-                        have_static = False
-                        prev = None
+                    if not have_static:
+                        static_res = sess.sh(P.STATIC, timeout=45, check=False)
+                        if not self._is_stale(sess):
+                            info = P.parse_static(static_res.out, serial=sess.serial)
+                            self.static.emit(info)
+                            have_static = True
 
-                # 4. Fetch static info once per device connection
-                if not have_static:
-                    static_res = self.adb.sh(P.STATIC, check=False)
-                    info = P.parse_static(static_res.out, serial=self.adb.serial)
-                    self.static.emit(info)
-                    have_static = True
+                    r = sess.sh(P.LIVE, timeout=30, check=False, quiet=True)
+                    data, prev = P.parse_live(r.out, prev)
+                    if not self._is_stale(sess):
+                        self.sample.emit(data)
+                        self.status.emit("ok", f"Connected: {sess.serial}")
+                    else:
+                        have_static, prev = False, None
+                finally:
+                    self.adb.end_operation(sess)
 
-                # 5. Fetch live vitals
-                r = self.adb.sh(P.LIVE, timeout=20, check=False, quiet=True)
-                data, prev = P.parse_live(r.out, prev)
-                self.sample.emit(data)
-                self.status.emit("ok", f"Connected: {self.adb.serial}")
-
-            except Exception as e:
+            except Exception as e:                     # device unplugged mid-poll, timeout, ...
                 log.exception("monitor loop error")
-                self.status.emit("err", f"ADB error: {str(e)[:80]}")
+                self.status.emit("err", f"ADB error: {str(e)[:100]}")
+                have_static, prev, active_serial = False, None, None
 
             self._sleep(max(0.2, self.interval - (time.time() - t0)))
+
+    def _is_stale(self, sess) -> bool:
+        if getattr(self.adb, "is_switch_pending", False):
+            return True
+        req = getattr(self.adb, "requested_serial", None)
+        if req is not None and req != sess.serial:
+            return True
+        return getattr(self.adb, "serial", None) != sess.serial
