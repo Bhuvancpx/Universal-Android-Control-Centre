@@ -4,19 +4,39 @@ from collections import deque
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-                               QStackedWidget, QVBoxLayout, QWidget)
+                               QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+                               QScrollArea, QStackedWidget, QVBoxLayout, QWidget, QMenu)
 from core import parsers as P
 from core.adb import locate_adb
 from core.engine import Engine, HOST
-from core.probes import run_probes, PROBES
 from core.recorder import Recorder, cpu_freq_mhz, cpu_freq_pct
 from core.tweaks import ACTIONS, TWEAKS
+from .components.header import HeaderBar
+from .components.sidebar import Sidebar
 from .monitor_thread import Monitor
-from .theme import BAD, OK, WARN
+from .pages.dashboard import DashboardPage
+from .pages.device import DevicePage
+from .pages.diagnostics import DiagnosticsPage
+from .pages.battery import BatteryPage
+from .pages.storage import StoragePage
+from .pages.memory import MemoryPage
+from .pages.network import NetworkPage
+from .pages.applications import ApplicationsPage
+from .pages.tools import ToolsPage
+from .pages.settings import SettingsPage
+from .pages.reports import ReportsPage
+from . import theme
+from . import tokens as T
+from .tokens import WINDOW_H, WINDOW_W
 from .widgets import Spark, fill_table, make_table, run_async
 
 log = logging.getLogger("rac.ui")
+
+
+def _short(text: str, n: int = 38) -> str:
+    """Shorten a monitor message so it fits the sidebar device card."""
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[: n - 1].rstrip() + "…"
 METRICS = [("cpu_pct", "CPU load %"), ("ram_used_pct", "RAM used %"), ("ram_avail_mb", "RAM available MB"),
            ("psi_some10", "Memory pressure (PSI some, avg10)"), ("batt_temp", "Battery temp °C"),
            ("zone_max", "Hottest thermal zone °C"), ("cur_ma", "Battery current mA")]
@@ -37,47 +57,150 @@ CAPS = [
 ]
 
 
+# Sidebar destinations. An item is only enabled when a page of that meaning
+# exists; the rest stay visible but disabled with an explanatory tooltip rather
+# than opening an unrelated page. "PAGES" lists the existing UACC pages by their
+# real names so nothing is lost while the designed pages are still to be built.
+NAV_GROUPS = (
+    ("OVERVIEW", (
+        ("dashboard", "Dashboard", "grid", True),
+        ("device", "Device Information", "device", True,
+         "Read-only device properties from the connected device"),
+        ("diagnostics", "Diagnostics", "pulse", True,
+         "Read-only diagnostic checks covering ADB, device, battery, storage, memory and system"),
+    )),
+    ("HARDWARE", (
+        ("battery", "Battery", "battery", True,
+         "Read-only battery diagnostics: charge level, temperature, voltage, current and thermal status"),
+        ("storage", "Storage", "storage", True,
+         "Read-only storage diagnostics: internal storage usage, free space and storage warnings"),
+        ("memory", "Memory", "memory", True),
+        ("network", "Network", "wifi", True),
+    )),
+    ("MANAGEMENT", (
+        ("applications", "Applications", "apps", True,
+         "Installed application management: view, launch and safely uninstall user apps"),
+        ("tools", "System Tools", "tools", True,
+         "Device info shortcuts, ADB status and safe system operations"),
+        ("settings", "Settings", "settings", True,
+         "Personalization, appearance, sidebar and dashboard layout"),
+        ("reports", "Reports & Activity", "report", True,
+         "Change history, diagnostic history, exports and activity tracking"),
+    )),
+    ("PAGES", (
+        ("hardware_dash", "Hardware Dashboard", "grid", True),
+        ("opt", "Optimize", "tools", True),
+        ("perf", "Performance Monitor", "pulse", True),
+        ("audio", "Audio & Bluetooth", "wifi", True),
+        ("safety", "Safety & Reports", "shield", True),
+        ("caps", "Capabilities", "settings", True),
+    )),
+)
+
+PAGE_TITLES = {
+    "diagnostics": ("Diagnostics", "Read-only diagnostic checks covering ADB, device, battery, storage, memory and system"),
+    "device": ("Device Information", "Read-only device properties from the connected device"),
+    "dashboard": ("Dashboard", "Live device overview and system health"),
+    "hardware_dash": ("Hardware dashboard", "Live, read-only CPU, memory, storage and thermal readings"),
+    "memory": ("Memory", "Read-only memory diagnostics: RAM usage, memory pressure (PSI), zRAM compression and swap"),
+    "opt": ("Performance optimisation", "Reversible changes, verified and auto-rolled back"),
+    "perf": ("Performance Monitor", "Read-only session recording with CSV export"),
+    "audio": ("Audio & Bluetooth", "Read-only audio and Bluetooth diagnostics"),
+    "network": ("Network", "Read-only Wi-Fi, DNS and latency checks"),
+    "safety": ("Safety & Reports", "Backups, history and report export"),
+    "caps": ("Capabilities", "What this device build exposes to the shell user"),
+    "battery": ("Battery", "Read-only battery diagnostics: charge level, temperature, voltage, current and thermal status"),
+    "storage": ("Storage", "Read-only storage diagnostics: internal storage usage, free space and storage warnings"),
+    "applications": ("Applications", "Installed application management: view, launch and safely uninstall user apps"),
+    "tools": ("System Tools", "Device info shortcuts, ADB status and safe system operations"),
+    "settings": ("Settings", "Personalization, appearance, sidebar and dashboard layout"),
+    "reports": ("Reports & Activity", "Change history, diagnostic history, exports and activity tracking"),
+}
+
+
 class MainWindow(QMainWindow):
     PAGES = ["Dashboard", "Memory & Apps", "Optimize", "Performance Monitor", "Audio & Bluetooth", "Network", "Safety & Reports", "Capabilities"]
 
     def __init__(self, adb, store):
         super().__init__()
         self.adb, self.store, self.eng = adb, store, Engine(adb, store)
+        # Appearance comes from the saved config before any page is built, so
+        # widgets are created with the palette, font and accent they will keep.
+        self.prefs = theme.apply_prefs(store.cfg)
         self.info, self.last, self.hist = {}, {}, deque(maxlen=1200)
-        self._info_serial, self.probes = None, {}   # device the current info/charts belong to; probe results for it
         self.rec, self.before, self.after, self.tw_cur = Recorder(), None, None, {}
-        self.connected_devices = []
-        self._updating_dev_combo = False
+        self.model, self.current_key = "", "dashboard"
+        self.setWindowTitle("Universal Android Control Centre")
+        self.resize(WINDOW_W, WINDOW_H)
+        self.setMinimumSize(980, 660)
 
-        self.setWindowTitle("Universal Android Control Center")
-        self.resize(1260, 820)
         root = QWidget(); h = QHBoxLayout(root); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(0)
-        side = QFrame(); side.setObjectName("side"); side.setFixedWidth(230); sl = QVBoxLayout(side); sl.setContentsMargins(0, 0, 0, 10)
-        brand = QLabel("UNIVERSAL\nANDROID CONTROL CENTER"); brand.setObjectName("brand"); sl.addWidget(brand)
+        self.side = Sidebar(NAV_GROUPS, descriptions={k: v[1] for k, v in PAGE_TITLES.items()})
+        self.side.navigate.connect(self.on_nav)
+        self.side.adb_clicked.connect(self.pick_adb)
 
-        # Device selector
-        dev_box = QWidget(); dbl = QVBoxLayout(dev_box); dbl.setContentsMargins(12, 0, 12, 6); dbl.setSpacing(4)
-        dlbl = QLabel("Target Device:"); dlbl.setObjectName("note"); dbl.addWidget(dlbl)
-        self.dev_combo = QComboBox(); self.dev_combo.setObjectName("devSelect")
-        self.dev_combo.addItem("Searching devices…", None)
-        self.dev_combo.currentIndexChanged.connect(self.on_device_selected)
-        dbl.addWidget(self.dev_combo)
-        sl.addWidget(dev_box)
-
-        self.nav = QListWidget(); self.nav.addItems(self.PAGES); sl.addWidget(self.nav, 1)
-        self.conn = QLabel("● Searching…"); self.conn.setObjectName("conn"); self.conn.setWordWrap(True); sl.addWidget(self.conn)
-        b = QPushButton("Set adb.exe…"); b.clicked.connect(self.pick_adb); sl.addWidget(b)
         self.stack = QStackedWidget()
-        for build in (self.pg_dash, self.pg_mem, self.pg_opt, self.pg_perf, self.pg_audio, self.pg_net, self.pg_safe, self.pg_caps):
-            self.stack.addWidget(build())
-        h.addWidget(side); h.addWidget(self.stack, 1); self.setCentralWidget(root)
-        self.nav.currentRowChanged.connect(self.on_page); self.nav.setCurrentRow(0)
+        self.page_index = {}
+        self.dash = DashboardPage()
+        self.dash.refresh_requested.connect(self.refresh_now)
+        self.dash.settings_requested.connect(self.open_settings_menu)
+        self.dash.action.connect(self.on_quick_action)
+        self._add_page("dashboard", self.dash)
+        self.device_page = DevicePage(adb=self.adb)
+        self.device_page.refresh_requested.connect(self.refresh_now)
+        self._add_page("device", self.device_page)
+        self.diag_page = DiagnosticsPage(adb=self.adb, store=self.store)
+        self.diag_page.run_requested.connect(self._run_diagnostics)
+        self._add_page("diagnostics", self.diag_page)
+        self.battery_page = BatteryPage(adb=self.adb)
+        self.battery_page.refresh_requested.connect(self.refresh_now)
+        self._add_page("battery", self.battery_page)
+        self.storage_page = StoragePage(adb=self.adb)
+        self.storage_page.refresh_requested.connect(self.refresh_now)
+        self._add_page("storage", self.storage_page)
+        self.memory_page = MemoryPage(adb=self.adb)
+        self.memory_page.refresh_requested.connect(self.refresh_now)
+        self._add_page("memory", self.memory_page)
+        self.network_page = NetworkPage(adb=self.adb)
+        self.network_page.refresh_requested.connect(self.refresh_now)
+        self._add_page("network", self.network_page)
+        self._add_page("hardware_dash", self.pg_dash())
+        self._add_page("opt", self.pg_opt())
+        self._add_page("perf", self.pg_perf())
+        self._add_page("audio", self.pg_audio())
+        self._add_page("safety", self.pg_safe())
+        self._add_page("caps", self.pg_caps())
+        self.applications_page = ApplicationsPage(adb=self.adb, store=self.store, engine=self.eng)
+        self.applications_page.refresh_requested.connect(self.refresh_now)
+        self._add_page("applications", self.applications_page)
+        self.tools_page = ToolsPage(adb=self.adb, store=self.store)
+        self.tools_page.refresh_requested.connect(self.refresh_now)
+        self._add_page("tools", self.tools_page)
+        self.settings_page = SettingsPage(adb=self.adb, store=self.store)
+        self.settings_page.settings_changed.connect(self.apply_preferences)
+        self._add_page("settings", self.settings_page)
+        self.reports_page = ReportsPage(adb=self.adb, store=self.store, engine=self.eng)
+        self.reports_page.refresh_requested.connect(self.refresh_now)
+        self._add_page("reports", self.reports_page)
 
+        self.header = HeaderBar()
+        self.header.refresh_clicked.connect(self.refresh_now)
+        self.header.settings_clicked.connect(self.open_settings_menu)
+
+        content = QWidget()
+        cv = QVBoxLayout(content); cv.setContentsMargins(0, 0, 0, 0); cv.setSpacing(0)
+        cv.addWidget(self.header)
+        cv.addWidget(self.stack, 1)
+
+        h.addWidget(self.side); h.addWidget(content, 1); self.setCentralWidget(root)
+        self._apply_page_meta("dashboard")
+        self.side.set_active("dashboard")
+        self.side.set_device(None, "Searching for a device…")
+        self.header.set_connected(False)
+        self.dash.update_activity(self.store.read_history(3))
+        self.apply_preferences()
         self.mon = Monitor(adb)
-        self.mon.sample.connect(self.on_sample)
-        self.mon.static.connect(self.on_static)
-        self.mon.status.connect(self.on_status)
-        self.mon.devices_changed.connect(self.on_devices_changed)
+        self.mon.sample.connect(self.on_sample); self.mon.static.connect(self.on_static); self.mon.status.connect(self.on_status)
         self.mon.start()
 
     # ------------------------------------------------------------ helpers
@@ -122,9 +245,14 @@ class MainWindow(QMainWindow):
 
     def _need_device(self):
         if not self.adb.serial:
-            QMessageBox.warning(self, "No device", "Connect an Android device and accept USB debugging first.")
+            QMessageBox.warning(self, "No device", "Connect the phone and accept USB debugging first.")
             return False
         return True
+
+    def _android_detail(self):
+        pr = self.info.get("props", {}) if self.info else {}
+        release = pr.get("ro.build.version.release")
+        return f"USB · Android {release}" if release else "Connected"
 
     def pick_adb(self):
         p, _ = QFileDialog.getOpenFileName(self, "Select adb.exe", "", "adb (adb.exe)")
@@ -132,105 +260,216 @@ class MainWindow(QMainWindow):
             self.adb.user_path = p; self.adb.path = locate_adb(p)
             self.store.cfg["adb_path"] = p; self.store.save_cfg()
 
-    def on_page(self, i):
-        self.stack.setCurrentIndex(i)
-        if not self.adb.serial: return
-        {1: self.refresh_mem, 2: self.refresh_tweaks, 6: self.refresh_history}.get(i, lambda: None)()
+    def _add_page(self, key, widget):
+        # Each page scrolls on its own, so a wide legacy page cannot force the
+        # window past the recovered 1246x778 and the dashboard stays unscrolled.
+        # The shell header already shows the page title, so the page's own
+        # heading (objectName "h1" from _title) is hidden to avoid a duplicate.
+        for heading in widget.findChildren(QLabel, "h1"):
+            heading.hide()
+            if heading.parentWidget() is not None and heading.parentWidget().layout() is not None:
+                heading.parentWidget().layout().setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(widget)
+        self.page_index[key] = self.stack.count()
+        self.stack.addWidget(scroll)
 
-    # ------------------------------------------------------------ multi-device handling
-    def on_devices_changed(self, devs):
-        self.connected_devices = devs
-        self._updating_dev_combo = True
-        self.dev_combo.clear()
-        if not devs:
-            self.dev_combo.addItem("No devices connected", None)
-        else:
-            sel_idx = 0
-            for idx, d in enumerate(devs):
-                status_tag = "" if d.is_ready else f" ({d.state})"
-                self.dev_combo.addItem(f"{d.display_name}{status_tag}", d.serial)
-                if self.adb.serial and d.serial == self.adb.serial:
-                    sel_idx = idx
-            self.dev_combo.setCurrentIndex(sel_idx)
-        self._updating_dev_combo = False
+    def _apply_page_meta(self, key):
+        title, subtitle = PAGE_TITLES.get(key, ("UACC", ""))
+        self.header.set_title(title, subtitle)
 
-    def on_device_selected(self, index):
-        if self._updating_dev_combo or index < 0:
+    def on_nav(self, key):
+        i = self.page_index.get(key)
+        if i is None:
             return
-        serial = self.dev_combo.itemData(index)
-        if serial and serial != self.adb.serial:
-            self.mon.select_device(serial)
-            self.statusBar().showMessage(f"Switching active target to {serial}…", 3000)
+        self.current_key = key
+        self.stack.setCurrentIndex(i)
+        self._apply_page_meta(key)
+        self.side.set_active(key)
+        if key == "dashboard":
+            self.dash.update_activity(self.store.read_history(3))
+        elif key == "device":
+            self.device_page.set_device(self.info, self.adb.serial, bool(self.adb.serial),
+                                        self.adb.transport)
+        elif key == "diagnostics":
+            if self.adb.serial:
+                self.diag_page._run()
+            else:
+                self.statusBar().showMessage("Connect the phone to run diagnostics", 5000)
+        elif key == "battery":
+            self.battery_page.set_connection(bool(self.adb.serial), self.adb.serial)
+            if self.adb.serial:
+                self.refresh_battery()
+            else:
+                self.statusBar().showMessage("Connect the phone to view battery info", 5000)
+        elif key == "storage":
+            self.storage_page.set_connection(bool(self.adb.serial), self.adb.serial)
+            if self.adb.serial:
+                self.refresh_storage()
+            else:
+                self.statusBar().showMessage("Connect the phone to view storage info", 5000)
+        elif key == "memory":
+            self.memory_page.set_connection(bool(self.adb.serial), self.adb.serial)
+            if self.adb.serial:
+                self.refresh_memory()
+            else:
+                self.statusBar().showMessage("Connect the phone to view memory info", 5000)
+        elif key == "network":
+            self.network_page.set_connection(bool(self.adb.serial), self.adb.serial)
+            if self.adb.serial:
+                self.refresh_network()
+            else:
+                self.statusBar().showMessage("Connect the phone to view network info", 5000)
+        elif key == "applications":
+            if self.adb.serial:
+                self.applications_page._refresh()
+            else:
+                self.statusBar().showMessage("Connect the phone to manage applications", 5000)
+        elif key == "tools":
+            if self.adb.serial:
+                self.tools_page.set_device_info(self.info, self.adb.serial, True, self.adb.transport)
+            else:
+                self.statusBar().showMessage("Connect the phone to use system tools", 5000)
+        elif key == "reports":
+            self.reports_page._refresh_history()
+            self.reports_page._refresh_diagnostic_history()
+            self.reports_page._refresh_activity()
+        if not self.adb.serial: return
+        {"opt": self.refresh_tweaks, "safety": self.refresh_history}.get(key, lambda: None)()
+
+    def _run_diagnostics(self):
+        """Run diagnostics from the Safety & Reports page or the diagnostics page."""
+        if not self.adb.serial:
+            self.statusBar().showMessage("Connect the phone to run diagnostics", 5000)
+            return
+        self.diag_page._run()
+
+    def apply_preferences(self):
+        """Apply every saved preference to the running window.
+
+        Called at startup and whenever the Settings page reports a change, so a
+        preference update never needs an application restart.
+        """
+        prefs = theme.normalize_prefs(self.store.cfg)
+        self.prefs = prefs
+        theme.apply_palette(prefs["theme"], prefs["accent"], prefs["font_size"])
+        self.side.set_rail_width(prefs["sidebar_width"])
+        self.side.set_row_spacing(prefs["sidebar_spacing"])
+        self.dash.apply_preset(prefs["density"])
+        self.dash.apply_visibility(set(prefs["dashboard_hidden"]))
+        return prefs
+
+    def refresh_now(self):
+        self.mon.nudge()
+        self.dash.update_activity(self.store.read_history(3))
+        self.statusBar().showMessage("Requested a fresh device sample", 4000)
+
+    def refresh_battery(self):
+        """Refresh the battery page from the latest live sample."""
+        if not self.adb.serial:
+            return
+        self.battery_page.set_connection(True, self.adb.serial)
+        self.battery_page.set_sample(self.last)
+        self.battery_page.refresh_requested.emit()
+
+    def refresh_storage(self):
+        """Refresh the storage page from the latest live sample."""
+        if not self.adb.serial:
+            return
+        self.storage_page.set_connection(True, self.adb.serial)
+        self.storage_page.set_sample(self.last)
+        self.storage_page.refresh_requested.emit()
+
+    def refresh_memory(self):
+        """Refresh the memory page from the latest live sample."""
+        if not self.adb.serial:
+            return
+        self.memory_page.set_connection(True, self.adb.serial)
+        self.memory_page.set_sample(self.last)
+        self.memory_page.refresh_requested.emit()
+
+    def refresh_network(self):
+        """Refresh the network page from the latest live sample."""
+        if not self.adb.serial:
+            return
+        self.network_page.set_connection(True, self.adb.serial)
+        # Try to populate Wi-Fi data from the last sample if available
+        # The network page needs explicit inspection, but we can pre-populate
+        # from the monitor's data if it has network info
+        self.network_page._inspect()
+
+    def open_settings_menu(self):
+        menu = QMenu(self)
+        act_adb = menu.addAction("Set adb.exe…")
+        act_settings = menu.addAction("Settings & personalization…")
+        act_data = menu.addAction("Open data folder")
+        act_reports = menu.addAction("Open reports folder")
+        anchor = self.header.settings_btn.mapToGlobal(self.header.settings_btn.rect().bottomLeft())
+        chosen = menu.exec(anchor)
+        if chosen is act_adb:
+            self.pick_adb()
+        elif chosen is act_settings:
+            self.on_nav("settings")
+        elif chosen is act_data:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.store.dir)))
+        elif chosen is act_reports:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.store.dir / "reports")))
+
+    def on_quick_action(self, key):
+        if key == "refresh":
+            self.refresh_now()
+        elif key == "diagnostics":
+            self.on_nav("caps")
+            if self.adb.serial:
+                self.run_probe()
+            else:
+                self.statusBar().showMessage("Connect the phone to run the capability probe", 5000)
+        elif key == "report":
+            self.on_nav("safety")
+        elif key == "tools":
+            self.on_nav("opt")
 
     # ------------------------------------------------------------ monitor signals
     def on_status(self, level, text):
-        col = {"ok": OK, "warn": WARN, "err": BAD}[level]
-        self.conn.setText(f"● {text}"); self.conn.setStyleSheet(f"color:{col}")
-
-    def _reset_device_state(self):
-        """A different phone is now selected: nothing measured on the previous one may leak into
-        charts, recordings, comparisons or the tweak table."""
-        if self.rec.active:
-            self.rec_stop()
-            self.rec_out.setPlainText("Recording stopped automatically: the selected device changed.\n\n" + self.rec_out.toPlainText())
-        self.hist.clear(); self.last, self.probes = {}, {}
-        self.before = self.after = None
-        self.tw_cur = {}
-        for sp in (self.sp_cpu, self.sp_ram, *[c[2] for c in self.pf.values()]):
-            sp.d.clear(); sp.update()
-        self.fill_compare()
-        fill_table(self.proc_table, []); fill_table(self.app_table, [])
-
-    def _probe_job(self):
-        """Run every capability probe pinned to ONE device for its whole duration."""
-        sess = self.adb.begin_operation()
-        try:
-            return sess.serial, run_probes(sess)
-        finally:
-            self.adb.end_operation(sess)
-
-    def _probes_done(self, res, err):
-        if err or not res or res[0] != self._info_serial:
-            return                          # failed, or the user already switched to another device
-        self.probes = res[1]
-        adapter = self.info.get("adapter")
-        if adapter:
-            adapter.update_probes(self.probes)
-            fill_table(self.adapter_caps_table, [(c.category, c.name, c.status, c.details) for c in adapter.capabilities])
-            ok = sum(1 for p in self.probes.values() if p.ok)
-            self.compat_lbl.setText(f"Adapter: [{adapter.get_display_badge()}]  |  {ok}/{len(PROBES)} capability probes verified on this device")
-            self.compat_lbl.setStyleSheet(f"color:{OK if ok else WARN}")
+        connected = level == "ok"
+        self.dash.set_link(connected, text, self.adb.serial if connected else None)
+        identity = " · ".join(x for x in (self.model, self.adb.serial) if x) if connected else ""
+        self.header.set_connected(connected, identity)
+        if connected:
+            self.side.set_device(self.model or "Device", self._android_detail())
+            self.battery_page.set_connection(True, self.adb.serial)
+            self.storage_page.set_connection(True, self.adb.serial)
+            self.memory_page.set_connection(True, self.adb.serial)
+            self.network_page.set_connection(True, self.adb.serial)
+        else:
+            self.side.set_device(None, _short(text))
+            # A disconnect must not leave the last memory/battery/storage readings on screen.
+            self.memory_page.clear()
+            self.battery_page.clear()
+            self.storage_page.clear()
+            self.network_page.clear()
 
     def on_static(self, info):
-        dev0 = info.get("device_info")
-        serial = dev0.serial if dev0 else None
-        if serial != self._info_serial:
-            self._reset_device_state()
-            self._info_serial = serial
         self.info = info; pr = info["props"]
-        dev = info.get("device_info")
-        adapter = info.get("adapter")
-        if self.adb.serial and serial == self.adb.serial:
-            run_async(self._probe_job, self._probes_done)
-
-        badge_text = adapter.get_display_badge() if adapter else "Universal Adapter"
-        self.compat_lbl.setText(f"Adapter: [{badge_text}]  |  ABI: {dev.cpu_architecture if dev else 'n/a'}  |  capabilities: probing…")
-        self.compat_lbl.setStyleSheet(f"color:{WARN}")
-
-        title_line = f"{dev.display_title if dev else 'Android Device'}  |  {dev.android_version_display if dev else 'Android'}"
-        soc_line = f"SoC (as reported by the device): {dev.soc_model if dev else pr.get('ro.board.platform', '?')}  |  {info['nproc']} logical cores"
-        if dev and dev.soc_published:
-            soc_line += f"\nVendor-published chip: {dev.soc_published}  (not read from the device; source: {dev.soc_published_source})"
-        sec_line = f"Build: {pr.get('ro.build.display.id') or pr.get('ro.build.fingerprint', '?')[:40]}  |  Root: {dev.root_detail if dev else 'n/a'}  |  Bootloader: {pr.get('ro.boot.flash.locked', '?')}"
-
-        self.dev_lbl.setText(f"{title_line}\n{soc_line}\n{sec_line}\nGPU: {info['gpu']}\nCPU: {'; '.join(info['cpuinfo']) or 'n/a'}")
-
+        self.dev_lbl.setText(f"{pr.get('ro.product.model', '?')} ({pr.get('ro.product.device', '?')})  |  Android {pr.get('ro.build.version.release', '?')} "
+                             f"(SDK {pr.get('ro.build.version.sdk', '?')})  |  {pr.get('ro.build.display.id', '?')}\n"
+                             f"Platform: {pr.get('ro.board.platform') or pr.get('ro.hardware') or '?'}  |  ABI {pr.get('ro.product.cpu.abi', '?')}  |  "
+                             f"{info['nproc']} logical cores  |  Bootloader locked: {pr.get('ro.boot.flash.locked') or '?'}\n"
+                             f"GPU: {info['gpu']}\nCPU: {'; '.join(info['cpuinfo']) or 'n/a'}")
+        self.compat_lbl.setText("✔ Verified target (serenity, Android 15)" if info["compat_ok"] else
+                                "⚠ Different device/build than the tested Redmi A5 / Android 15: every change is still verified and auto-rolled back")
+        self.compat_lbl.setStyleSheet(f"color:{T.SUCCESS if info['compat_ok'] else T.WARNING}")
+        self.model = pr.get('ro.product.model') or ""
+        self.dash.update_static(info)
+        self.header.set_device_identity(self.model or "Device", self.adb.serial)
+        self.side.set_device(self.model or "Device", self._android_detail())
         lmk = [f"{k.replace('ro.lmk.', '')}={v}" for k, v in pr.items() if k.startswith("ro.lmk.") and v]
-        self.mem_info.setText("Low-memory-killer props: " + (", ".join(lmk) or "none exposed") + "   |   vm: " + (", ".join(info["vm"]) or "not readable"))
-
-        # Update Capabilities page adapter section if table exists
-        if hasattr(self, "adapter_caps_table") and adapter:
-            fill_table(self.adapter_caps_table, [(c.category, c.name, c.status, c.details) for c in adapter.capabilities])
+        self.memory_page.set_notes("Low-memory-killer props: " + (", ".join(lmk) or "none exposed") + "   |   vm: " + (", ".join(info["vm"]) or "not readable"))
+        if self.adb.serial:
+            self.device_page.set_device(self.info, self.adb.serial, True,
+                                        self.adb.transport)
 
     def on_sample(self, d):
         self.last = d; self.hist.append(d)
@@ -250,7 +489,7 @@ class MainWindow(QMainWindow):
             self.c_disk[1].setText(f"{pct:.0f}%"); self.c_disk[3].setValue(int(pct))
             self.c_disk[2].setText(f"{usd / 1048576:.1f} GB used · {av / 1048576:.1f} GB free of {tot / 1048576:.1f} GB (/data)")
         t = d["batt_temp"]
-        self.c_bat[1].setText("n/a" if t is None else f"{t:.1f} °C"); self.c_bat[1].setStyleSheet(f"color:{BAD if (t or 0) >= 42 else WARN if (t or 0) >= 38 else OK}")
+        self.c_bat[1].setText("n/a" if t is None else f"{t:.1f} °C"); self.c_bat[1].setStyleSheet(f"color:{T.DANGER if (t or 0) >= 42 else T.WARNING if (t or 0) >= 38 else T.SUCCESS}")
         self.c_bat[3].setValue(d["batt_level"] or 0)
         zs = sorted(d["zones"], key=lambda z: -z[1])[:3]
         self.c_bat[2].setText(f"Battery {d['batt_level']}% · {d['batt_status']}{' (' + '/'.join(d['powered']) + ')' if d['powered'] else ''} · "
@@ -259,10 +498,20 @@ class MainWindow(QMainWindow):
         fill_table(self.pol_table, [(p["name"], p["cpus"], f"{(p['cur'] or 0) / 1000:.0f} MHz", f"{(p['min'] or 0) / 1000:.0f}–{(p['max'] or 0) / 1000:.0f} MHz",
                                      f"{(p['hw_max'] or 0) / 1000:.0f} MHz", p["gov"] or "n/a", p["avail"] or "n/a") for p in pol])
         self.perf_update(d)
+        self.dash.update_sample(d)
+        if self.current_key == "memory":
+            # Keep the visible Memory page live instead of only on navigation.
+            self.memory_page.set_sample(d)
+        if self.current_key == "battery":
+            # Same for Battery: live readings while the page is open.
+            self.battery_page.set_sample(d)
+        if self.current_key == "storage":
+            # And Storage: keep the analyzer live while it is visible.
+            self.storage_page.set_sample(d)
 
     # ------------------------------------------------------------ pages
     def pg_dash(self):
-        self.dev_lbl = QLabel("Waiting for Android device…"); self.dev_lbl.setWordWrap(True); self.dev_lbl.setObjectName("sub")
+        self.dev_lbl = QLabel("Waiting for device…"); self.dev_lbl.setWordWrap(True); self.dev_lbl.setObjectName("sub")
         self.compat_lbl = QLabel(""); self.compat_lbl.setWordWrap(True)
         self.c_cpu, self.c_ram = self._card("CPU"), self._card("MEMORY")
         self.c_disk, self.c_bat = self._card("STORAGE"), self._card("BATTERY & THERMAL")
@@ -273,40 +522,8 @@ class MainWindow(QMainWindow):
         gw = QWidget(); gw.setLayout(g)
         self.pol_table = make_table(["Policy", "Cores", "Current", "Min–max limit", "HW max", "Governor", "Available governors"])
         self.pol_table.setMaximumHeight(170)
-        return self._page(self._title("Hardware dashboard", "Live, read-only vitals. Governors and frequencies are shown for diagnostic analysis."),
+        return self._page(self._title("Hardware dashboard", "Live, read-only. Governors/frequencies are shown for analysis; changing them needs root and is not offered."),
                           self.dev_lbl, self.compat_lbl, (gw, 1), QLabel("CPU frequency policies (clusters)"), self.pol_table)
-
-    def pg_mem(self):
-        self.mem_info = QLabel(""); self.mem_info.setObjectName("note"); self.mem_info.setWordWrap(True)
-        self.proc_table = make_table(["PSS MB", "Process", "PID"])
-        self.app_table = make_table(["User app", "Background mode (RUN_ANY_IN_BACKGROUND)", "Original (if restricted)"])
-        return self._page(self._title("Memory & background apps", "Restricting an app only stops it running in the background; it still works when opened. System apps and Google Play Services are never touched."),
-                          self.mem_info, QLabel("Top processes by memory"), (self.proc_table, 1), QLabel("Installed user apps"), (self.app_table, 1),
-                          self._row(self._btn("Refresh", self.refresh_mem), self._btn("Restrict background (selected)", self.restrict_sel, "primary"),
-                                    self._btn("Restore selected", self.restore_sel), self._btn("Trim cached processes", lambda: self.run_action(ACTIONS[0]))))
-
-    def refresh_mem(self):
-        if not self._need_device(): return
-        run_async(lambda: (P.parse_procs(self.adb.sh(P.MEMINFO_PROCS, timeout=40, check=False).out), self.eng.list_user_apps()), self._mem_done)
-
-    def _mem_done(self, res, err):
-        if err: return self.statusBar().showMessage(f"Refresh failed: {err}", 5000)
-        procs, apps = res
-        fill_table(self.proc_table, [(f"{m:.0f}", n, p) for m, n, p in procs[:25]])
-        st = self.store.device_state(self.adb.serial)["apps"] if self.adb.serial else {}
-        fill_table(self.app_table, [(p, m, st.get(p, "")) for p, m in sorted(apps)], {(i, 1): WARN for i, (p, m) in enumerate(sorted(apps)) if m in ("ignore", "deny")})
-
-    def _sel(self, table, col=0):
-        return [table.item(i.row(), col).text() for i in table.selectionModel().selectedRows()]
-
-    def restrict_sel(self):
-        pk = self._sel(self.app_table)
-        if pk and self._confirm("Restrict background", "Restrict background activity for:\n" + "\n".join(pk) + "\n\nOriginal mode is backed up; restore any time."):
-            run_async(lambda: [(p,) + self.eng.restrict_app(p) for p in pk], self._after_changes)
-
-    def restore_sel(self):
-        pk = self._sel(self.app_table)
-        if pk: run_async(lambda: [(p,) + self.eng.restore_app(p) for p in pk], self._after_changes)
 
     def run_action(self, a):
         if self._need_device() and self._confirm(a.title, f"{a.purpose}\n\n{a.note}\n\nRun it?"):
@@ -318,7 +535,7 @@ class MainWindow(QMainWindow):
         if err: return QMessageBox.critical(self, "Error", str(err))
         QMessageBox.information(self, "Result", "\n".join(f"{'✔' if ok else '✘'} {n}: {m}" for n, ok, m in res))
         self.refresh_tweaks(); self.refresh_history()
-        if self.stack.currentIndex() == 1: self.refresh_mem()
+        if self.current_key == "memory": self.refresh_memory()
 
     # ---- optimize
     def pg_opt(self):
@@ -344,7 +561,7 @@ class MainWindow(QMainWindow):
             vals = [cur.get(f"{ns}/{k}") for ns, k, _, _ in t.settings]
             at = all(v == r for v, (_, _, r, _) in zip(vals, t.settings))
             rows.append((t.title, t.category, " / ".join(str(v) for v in vals), " / ".join(r for _, _, r, _ in t.settings), t.level, f"{t.purpose} {t.impact}"))
-            colors[(i, 2)] = OK if at else WARN
+            colors[(i, 2)] = T.SUCCESS if at else T.WARNING
         fill_table(self.tw_table, rows, colors)
 
     def _selected_tweaks(self):
@@ -368,7 +585,7 @@ class MainWindow(QMainWindow):
         ts = self._selected_tweaks()
         if ts and self._need_device(): run_async(lambda: [(t.title,) + self.eng.revert(t) for t in ts], self._after_changes)
 
-    # ---- performance monitor
+    # ---- performance monitor (read-only; never changes the phone)
     def _chart(self, title, color, vmax, auto=False):
         f = QFrame(); f.setObjectName("card"); l = QVBoxLayout(f)
         t = QLabel(title); t.setObjectName("cardTitle"); v = QLabel("—"); v.setObjectName("big")
@@ -414,7 +631,7 @@ class MainWindow(QMainWindow):
         if self.rec.active:
             self.rec.add(d)
             self.rec_lbl.setText(f"● Recording “{self.rec.label or 'unnamed'}”: {len(self.rec.samples)} samples, {self.rec.elapsed():.0f} s")
-            self.rec_lbl.setStyleSheet(f"color:{BAD}")
+            self.rec_lbl.setStyleSheet(f"color:{T.DANGER}")
 
     def rec_start(self):
         if not self._need_device() or self.rec.active: return
@@ -445,9 +662,9 @@ class MainWindow(QMainWindow):
 
     # ---- audio / bluetooth
     def pg_audio(self):
-        self.audio_sum = QLabel("Run diagnostics with headset connected for Bluetooth details."); self.audio_sum.setWordWrap(True)
+        self.audio_sum = QLabel("Run diagnostics with the headset connected for Bluetooth details."); self.audio_sum.setWordWrap(True)
         self.audio_out = QPlainTextEdit(); self.audio_out.setReadOnly(True)
-        return self._page(self._title("Audio & Bluetooth", "Read-only. Codec choice stays automatic: forcing a codec / HW offload is not possible without root."),
+        return self._page(self._title("Audio & Bluetooth", "Read-only. Codec choice stays automatic: forcing a codec / HW offload is not possible without root, and SBC+AAC are what the firmware lists."),
                           self._row(self._btn("Run diagnostics", self.run_audio, "primary")), self.audio_sum, (self.audio_out, 1))
 
     def run_audio(self):
@@ -464,7 +681,7 @@ class MainWindow(QMainWindow):
         self.ping_host = QLineEdit("8.8.8.8"); self.ping_host.setMaximumWidth(200)
         self.net_sum = QLabel("—"); self.net_sum.setWordWrap(True)
         self.net_out = QPlainTextEdit(); self.net_out.setReadOnly(True)
-        return self._page(self._title("Network", "Read-only inspection plus a latency test run from the phone."),
+        return self._page(self._title("Network", "Read-only inspection plus a latency test run from the phone. Settings cannot improve the route to a game server, so none are claimed."),
                           self._row(self._btn("Inspect Wi-Fi / DNS", self.run_net), QLabel("Ping target:"), self.ping_host, self._btn("Run latency test (10 pings)", self.run_ping, "primary")),
                           self.net_sum, (self.net_out, 1))
 
@@ -495,8 +712,7 @@ class MainWindow(QMainWindow):
         self.log_view = QPlainTextEdit(); self.log_view.setReadOnly(True); self.log_view.setMaximumHeight(110)
         return self._page(self._title("Safety, history & reports", f"All backups, history and logs live in {self.store.dir}"),
                           self._row(self._btn("Backup settings", self.do_backup, "primary"), self._btn("Restore previous backup", self.do_restore),
-                                    self._btn("Restore all (undo this app's changes)", self.do_restore_all), self._btn("Reset to Android defaults", self.do_reset, "danger"),
-                                    self._btn("Adopt legacy backups…", self.do_adopt)),
+                                    self._btn("Restore all (undo this app's changes)", self.do_restore_all), self._btn("Reset to Android defaults", self.do_reset, "danger")),
                           self._row(self._btn("Capture BEFORE", lambda: self.capture("before")), self._btn("Capture AFTER", lambda: self.capture("after")),
                                     self._btn("Export report (HTML)", self.do_report)),
                           self.cmp_table, QLabel("Change history"), (self.hist_table, 1), QLabel("Error log (tail)"), self.log_view)
@@ -504,7 +720,7 @@ class MainWindow(QMainWindow):
     def refresh_history(self):
         h = self.store.read_history()
         fill_table(self.hist_table, [(x["time"], x["action"], x["target"], "✔" if x["ok"] else "✘", x["detail"][:80]) for x in h],
-                   {(i, 3): (OK if x["ok"] else BAD) for i, x in enumerate(h)})
+                   {(i, 3): (T.SUCCESS if x["ok"] else T.DANGER) for i, x in enumerate(h)})
         self.log_view.setPlainText(self.store.tail_log(40))
 
     def _bg(self, fn, title):
@@ -515,16 +731,6 @@ class MainWindow(QMainWindow):
         if not self._need_device(): return
         run_async(self.eng.snapshot, lambda p, e: (QMessageBox.information(self, "Backup", f"Saved:\n{p}" if not e else str(e)), self.refresh_history()))
 
-    def do_adopt(self):
-        if not self._need_device(): return
-        if not self.store.has_legacy():
-            return QMessageBox.information(self, "Legacy backups", "There are no legacy (device-less) backups to adopt.")
-        serial = self.adb.serial
-        if self._confirm("Adopt legacy backups", "Backups created by an older version are not tied to any phone, so they are never applied automatically.\n\n"
-                         f"Assign them to {serial} ONLY if that is the phone they were taken from. Continue?"):
-            n = self.store.adopt_legacy(serial)
-            QMessageBox.information(self, "Legacy backups", f"Adopted {n['originals']} tweak backup(s) and {n['apps']} app restriction(s) for {serial}.")
-
     def do_restore(self):
         p = self.eng.latest_snapshot()
         if not p: return QMessageBox.information(self, "Restore", "No backup exists yet.")
@@ -532,7 +738,7 @@ class MainWindow(QMainWindow):
             self._bg(lambda: [("Backup " + p.name,) + self.eng.restore_snapshot(p)], "Restoring")
 
     def do_restore_all(self):
-        if self._confirm("Restore all", "Undo every change this app made using stored original values?"):
+        if self._confirm("Restore all", "Undo every change this app made (tweaks, per-app restrictions, gaming session) using the stored original values?"):
             self._bg(self.eng.restore_all, "Restoring")
 
     def do_reset(self):
@@ -564,30 +770,20 @@ class MainWindow(QMainWindow):
 
     # ---- capabilities
     def pg_caps(self):
-        self.adapter_caps_table = make_table(["Category", "Capability / Subsystem", "Status", "Detection Evidence"])
-        self.adapter_caps_table.setMaximumHeight(180)
-
         t = make_table(["Class", "Feature", "How / why"]); fill_table(t, CAPS)
-        colors = {"Read": "#6ea8ff", "Reve": OK, "One-": WARN, "Root": BAD, "Unsu": BAD}
+        colors = {"Read": T.INFO, "Reve": T.SUCCESS, "One-": T.WARNING,
+                  "Root": T.DANGER, "Unsu": T.DANGER}
         for r in range(t.rowCount()):
             t.item(r, 0).setForeground(QColor(colors[t.item(r, 0).text()[:4]]))
         self.probe_out = QPlainTextEdit(); self.probe_out.setReadOnly(True); self.probe_out.setMaximumHeight(170)
-        return self._page(self._title("Capabilities & Hardware Adapters", "Detected manufacturer capabilities and unprivileged shell hardware access status."),
-                          QLabel("Detected Manufacturer Capabilities:"), (self.adapter_caps_table, 1),
-                          QLabel("Platform Feature Classifications:"), (t, 1),
-                          self._row(self._btn("Probe this device", self.run_probe, "primary")), self.probe_out)
+        return self._page(self._title("Capabilities on this device", "What is real, what needs root, what is refused. Run the probe to see which read-only sources your firmware actually allows."),
+                          (t, 1), self._row(self._btn("Probe this device", self.run_probe, "primary")), self.probe_out)
 
     def run_probe(self):
         if not self._need_device(): return
-        def done(res, err):
-            if err or not res:
-                self.probe_out.setPlainText(f"Probe failed: {err}"); return
-            serial, probes = res
-            self.probe_out.setPlainText(f"Probes run on {serial}:\n" + "\n".join(
-                f"{'✔' if p.ok else '✘'} {n}: {p.status}  {p.detail[:70]}" for n, p in sorted(probes.items())))
-            if serial == self._info_serial:
-                self._probes_done(res, None)
-        run_async(self._probe_job, done)
+        run_async(lambda: self.adb.sh(P.PROBE_SCRIPT, check=False),
+                  lambda r, e: self.probe_out.setPlainText("\n".join(f"{'✔' if l.endswith('|ok') else '✘'} {l.split('|')[0]}: {'readable' if l.endswith('|ok') else 'blocked (needs root / SELinux)'}"
+                                                                    for l in r.out.split("\n") if "|" in l) if r else str(e)))
 
     def closeEvent(self, e):
         if self.rec.active:

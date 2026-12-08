@@ -1,53 +1,50 @@
-# UNIVERSAL ANDROID CONTROL CENTER
+# Universal Android Control Centre (UACC)
 
-Modern Windows (PySide6) management and diagnostic suite for Android devices (USB and Wireless ADB), supporting multiple manufacturers (Xiaomi/Redmi/POCO, Samsung, Google Pixel, Motorola, OnePlus/OPPO/Realme, Nothing, and generic AOSP).
-Physical reference target: **Redmi A5 (25028RN03I, "serenity"), Unisoc T606 (ums9230), Android 15 Go**.
+A Windows desktop app for Android device diagnostics, monitoring, and carefully managed ADB actions. The project was developed and exercised against a Redmi A5 running Android 15 Go; available readings and actions vary by device, Android version, and manufacturer firmware.
 
-No root required. Every change is confirmed, backed up, verified by read-back, auto-rolled back on failure, logged and reversible.
+The app does not require root. Managed changes are backed up and verified, with rollback attempted when verification fails. Review each action before applying it.
 
-## Install & Run
-1. Install Python 3.10+ (tick "Add Python to PATH").
-2. Connect your Android device via USB (or pair over Wireless ADB) and accept the RSA prompt.
-3. Double-click `install.bat` once, then `run.bat`.
-   - `adb.exe` is auto-located from platform-tools, PATH, `ADB_PATH`, or `ANDROID_HOME`; or use **Set adb.exe…**.
-4. Run tests:
-   ```powershell
-   .venv\Scripts\python -m unittest discover tests
-   ```
+## Run on Windows
 
-## Architecture
-```
-main.py                     Application entrypoint (Adb -> Store -> UI)
-core/
-  adb.py                    ADB locator, multi-device tracking, wireless connect, stdin script runner
-  device.py                 Universal hardware profiling & chipset detection (Unisoc, MTK, Snapdragon, Tensor, etc.)
-  adapters/                 Manufacturer compatibility adapter system
-    base.py                 BaseAdapter & Capability contracts
-    generic.py              Generic AOSP fallback
-    xiaomi.py               Xiaomi / Redmi / POCO adapter (HyperOS, MIUI, Go Edition)
-    samsung.py              Samsung OneUI & Knox adapter
-    google.py               Google Pixel & Tensor adapter
-    motorola.py             Motorola / Lenovo adapter
-    bbk.py                  OnePlus / OPPO / Realme (ColorOS / OxygenOS) adapter
-    nothing.py              Nothing OS adapter
-    factory.py              Dynamic adapter resolution registry
-  parsers.py                Device diagnostic scripts and pure Python parsers
-  tweaks.py                 Immutable registry of managed tweaks and safe actions
-  engine.py                 Backup -> apply -> verify -> auto-rollback -> audit history
-  recorder.py               Passive telemetry recorder with CSV export
-  store.py                  Persistence in %APPDATA%\UniversalAndroidControlCenter
-ui/
-  monitor_thread.py         Continuous multi-device monitoring thread with dynamic switching
-  widgets.py                Sparklines, table builders, and QThreadPool background runner
-  theme.py                  Dark modern stylesheet
-  main_window.py            Multi-device selector and 8-page control interface
-tests/
-  test_core.py              Simulated phone engine and parser unit tests
-  test_devices_adapters.py  Multi-device parsing, wireless ADB, hardware detection, adapter tests
-```
+1. Install Python 3.10 or later and enable **Add Python to PATH**.
+2. Install Android SDK Platform-Tools, enable USB debugging on the device, connect it, and accept the RSA authorization prompt.
+3. Double-click `UACC.bat` to create the local virtual environment, install dependencies, and start the app.
+
+Alternatively, run `install.bat` once and then `run.bat`. ADB is searched for through `ADB_PATH`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, the project `platform-tools` folder, and `PATH`. If it is not found, use **Set adb.exe...** in the app.
 
 ## Features
-* **Universal Multi-Device Support**: Seamlessly detect and switch between multiple connected USB devices, wireless ADB instances (`IP:port`), and emulators.
-* **Verified Capability Reporting**: Each manufacturer adapter exposes only genuinely detected hardware and OS capabilities without placebo claims.
-* **Non-Root Safety Guarantee**: No unverified writes. Zero modifications against ambiguous or disconnected devices.
-* **Real-Time Hardware Telemetry**: Live CPU load, cluster frequencies, RAM usage, PSI memory pressure, battery temp, and thermal zones.
+
+- Device information and live battery, memory, storage, CPU, and connection status.
+- Read-only diagnostics and capability checks that report unavailable device data rather than guessing.
+- Performance recording with CSV export.
+- Backups, change history, verification, and rollback support for managed settings.
+- Device tools and system actions exposed only where the connected device supports them.
+
+The app uses ADB capabilities rather than assuming every manufacturer exposes the same controls. Root-only actions, thermal-limit bypasses, overclocking, flashing, and unsupported "boost" claims are not offered.
+
+## Dashboard preview
+
+![UACC dashboard with synthetic fixture data](docs/screenshots/dashboard-fixture.png)
+
+The screenshot shows fixture data for demonstration; it is not a live device reading.
+
+## Project layout
+
+```text
+main.py             application entry point
+core/               ADB, diagnostics, device data, safe actions, persistence
+ui/                 main window, pages, components, widgets, and theme
+tests/              offline unit and UI tests
+requirements.txt    Python dependencies
+install.bat         create the virtual environment and install dependencies
+run.bat             launch the application
+UACC.bat            one-click setup and launch
+```
+
+Run the test suite with:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover tests
+```
+
+App settings, history, reports, and logs are stored under `%APPDATA%\UniversalAndroidControlCentre`.

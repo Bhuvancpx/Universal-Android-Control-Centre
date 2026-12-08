@@ -15,21 +15,47 @@ class Spark(QWidget):
         self.d, self.c, self.vmax, self.auto = deque(maxlen=n), QColor(color), vmax, autoscale
 
     def push(self, v):
-        self.d.append(0 if v is None else v)
+        # A missing reading stays missing: it breaks the line into segments
+        # instead of drawing a false 0 %.
+        self.d.append(None if v is None else v)
+        self.update()
+
+    def clear(self):
+        self.d.clear()
+        self.update()
+
+    def retint(self):
+        """Follow the active palette when the theme changes."""
+        from . import theme
+        self.c = QColor(theme.translate(self.c.name()))
         self.update()
 
     def paintEvent(self, _):
-        if len(self.d) < 2:
+        values = [v for v in self.d if v is not None]
+        if not values:
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        vmax = max(self.vmax, max(self.d)) if self.auto else self.vmax
-        step = w / (self.d.maxlen - 1)
+        vmax = max(self.vmax, max(values)) if self.auto else self.vmax
+        step = w / max(1, self.d.maxlen - 1)
         n = len(self.d)
-        pts = [QPointF(w - (n - 1 - i) * step, h - 2 - (min(v, vmax) / vmax) * (h - 4)) for i, v in enumerate(self.d)]
+        def pt(i, v):
+            return QPointF(w - (n - 1 - i) * step, h - 2 - (min(v, vmax) / vmax) * (h - 4))
         p.setPen(QPen(self.c, 2))
-        p.drawPolyline(pts)
+        runs, run = [], []
+        for i, v in enumerate(self.d):
+            if v is None:
+                runs.append(run)
+                run = []
+            else:
+                run.append(pt(i, v))
+        runs.append(run)
+        for seg in runs:
+            if len(seg) > 1:
+                p.drawPolyline(seg)
+            elif seg:
+                p.drawPoint(seg[0])
 
 
 def make_table(headers):
